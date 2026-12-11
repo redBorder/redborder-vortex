@@ -406,6 +406,9 @@ async fn main() {
         if let Some(ref topics) = dc.kafka_auto_key_mac_topics {
             std::env::set_var("VORTEX_KAFKA_AUTO_KEY_MAC_TOPICS", topics.join(","));
         }
+        if let Some(timeout_ms) = dc.kafka_message_timeout_ms.filter(|&v| v > 0) {
+            std::env::set_var("VORTEX_KAFKA_MESSAGE_TIMEOUT_MS", timeout_ms.to_string());
+        }
         if let Some(tri) = dc.nmsp_triangulation {
             std::env::set_var("VORTEX_NMSP_TRIANGULATION", if tri { "true" } else { "false" });
         }

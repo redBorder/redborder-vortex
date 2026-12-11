@@ -37,6 +37,8 @@ pub struct DaemonConfig {
 
     #[serde(rename = "kafka.auto_key_mac_topics")]
     pub kafka_auto_key_mac_topics: Option<Vec<String>>,
+    #[serde(rename = "kafka.message_timeout_ms")]
+    pub kafka_message_timeout_ms: Option<u64>,
 
     #[serde(rename = "nmsp.triangulation")]
     pub nmsp_triangulation: Option<bool>,
@@ -212,6 +214,9 @@ impl DaemonConfig {
         }
         if other.kafka_auto_key_mac_topics.is_some() {
             self.kafka_auto_key_mac_topics = other.kafka_auto_key_mac_topics;
+        }
+        if other.kafka_message_timeout_ms.is_some() {
+            self.kafka_message_timeout_ms = other.kafka_message_timeout_ms;
         }
         if other.nmsp_triangulation.is_some() {
             self.nmsp_triangulation = other.nmsp_triangulation;

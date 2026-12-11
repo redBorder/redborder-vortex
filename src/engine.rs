@@ -251,9 +251,14 @@ impl CompiledPipeline {
                             message_key: k.message_key.clone(),
                             auto_key_field: k.auto_key_field.clone(),
                             auto_key_topics: k.auto_key_topics.clone(),
+                            message_timeout_ms: k.message_timeout_ms,
                         };
-                        if let Ok(producer) = LiveKafkaProducer::new(cfg) {
-                            k.attach_live_producer(Arc::new(producer));
+                        match LiveKafkaProducer::new(cfg) {
+                            Ok(producer) => k.attach_live_producer(Arc::new(producer)),
+                            Err(e) => eprintln!(
+                                "Warning: Failed to create Kafka producer for topic '{}': {:#}",
+                                k.topic_id, e
+                            ),
                         }
                     }
                     CompiledOutputStmt::Conditional {

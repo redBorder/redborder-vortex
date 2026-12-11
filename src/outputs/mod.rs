@@ -13,6 +13,7 @@ pub struct KafkaOutput {
     pub message_key: Option<String>,
     pub auto_key_field: Option<String>,
     pub auto_key_topics: Vec<String>,
+    pub message_timeout_ms: u64,
     pub emitted: Arc<Mutex<Vec<Event>>>,
     pub live_producer: Option<Arc<LiveKafkaProducer>>,
 }
@@ -26,6 +27,7 @@ impl std::fmt::Debug for KafkaOutput {
             .field("message_key", &self.message_key)
             .field("auto_key_field", &self.auto_key_field)
             .field("auto_key_topics", &self.auto_key_topics)
+            .field("message_timeout_ms", &self.message_timeout_ms)
             .finish()
     }
 }
@@ -43,6 +45,7 @@ impl KafkaOutput {
             message_key: None,
             auto_key_field: None,
             auto_key_topics: kafka::default_auto_key_topics(),
+            message_timeout_ms: kafka::default_message_timeout_ms(),
             emitted: Arc::new(Mutex::new(Vec::new())),
             live_producer: None,
         }
@@ -78,6 +81,7 @@ impl KafkaOutput {
         out.message_key = message_key;
         out.auto_key_field = auto_key_field;
         out.auto_key_topics = auto_key_topics;
+        out.message_timeout_ms = kafka::parse_message_timeout_ms(block);
         Ok(out)
     }
 
@@ -85,9 +89,10 @@ impl KafkaOutput {
         if let Some(ref live) = self.live_producer {
             let lp = live.clone();
             let ev = event.clone();
+            let topic = self.topic_id.clone();
             tokio::spawn(async move {
                 if let Err(e) = lp.emit(&ev).await {
-                    eprintln!("Error sending Kafka message: {:#}", e);
+                    eprintln!("Error sending Kafka message to topic '{}': {:#}", topic, e);
                 }
             });
         }

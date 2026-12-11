@@ -1,8 +1,45 @@
-use crate::config::ast::PluginBlock;
+use crate::config::ast::{ConfigValue, PluginBlock};
 use crate::event::Event;
 use rdkafka::config::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use std::time::Duration;
+
+pub const DEFAULT_KAFKA_MESSAGE_TIMEOUT_MS: u64 = 60_000;
+/// `librdkafka` stores `message.timeout.ms` as a signed 32-bit int (`0..=i32::MAX`),
+/// where `0` means infinite and values `> i32::MAX` wrap/fail validation.
+pub const MAX_KAFKA_MESSAGE_TIMEOUT_MS: u64 = i32::MAX as u64;
+
+fn clamp_positive_timeout_ms(ms: u64) -> Option<u64> {
+    if ms == 0 {
+        None
+    } else {
+        Some(ms.min(MAX_KAFKA_MESSAGE_TIMEOUT_MS))
+    }
+}
+
+pub fn default_message_timeout_ms() -> u64 {
+    if let Ok(env_val) = std::env::var("VORTEX_KAFKA_MESSAGE_TIMEOUT_MS") {
+        if let Ok(ms) = env_val.trim().parse::<u64>() {
+            if let Some(valid) = clamp_positive_timeout_ms(ms) {
+                return valid;
+            }
+        }
+    }
+    DEFAULT_KAFKA_MESSAGE_TIMEOUT_MS
+}
+
+pub fn parse_message_timeout_ms(block: &PluginBlock) -> u64 {
+    let parsed = block.get_setting("message_timeout_ms").and_then(|v| match v {
+        ConfigValue::Integer(n) if *n > 0 => clamp_positive_timeout_ms(*n as u64),
+        ConfigValue::String(s) | ConfigValue::Identifier(s) => s
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(clamp_positive_timeout_ms),
+        _ => None,
+    });
+    parsed.unwrap_or_else(default_message_timeout_ms)
+}
 
 pub fn default_auto_key_topics() -> Vec<String> {
     if let Ok(env_val) = std::env::var("VORTEX_KAFKA_AUTO_KEY_MAC_TOPICS") {
@@ -27,6 +64,7 @@ pub struct KafkaProducerConfig {
     pub message_key: Option<String>,
     pub auto_key_field: Option<String>,
     pub auto_key_topics: Vec<String>,
+    pub message_timeout_ms: u64,
 }
 
 impl KafkaProducerConfig {
@@ -52,6 +90,7 @@ impl KafkaProducerConfig {
         let auto_key_field = block
             .get_str("auto_key_field")
             .map(|s| s.to_string());
+        let message_timeout_ms = parse_message_timeout_ms(block);
 
         Self {
             bootstrap_servers,
@@ -61,6 +100,7 @@ impl KafkaProducerConfig {
             message_key,
             auto_key_field,
             auto_key_topics,
+            message_timeout_ms,
         }
     }
 
@@ -94,11 +134,17 @@ impl KafkaProducerConfig {
         None
     }
 
+    pub fn effective_message_timeout_ms(&self) -> u64 {
+        clamp_positive_timeout_ms(self.message_timeout_ms)
+            .unwrap_or(DEFAULT_KAFKA_MESSAGE_TIMEOUT_MS)
+    }
+
     pub fn to_client_config(&self) -> ClientConfig {
+        let timeout_ms = self.effective_message_timeout_ms();
         let mut config = ClientConfig::new();
         config
             .set("bootstrap.servers", &self.bootstrap_servers)
-            .set("message.timeout.ms", "5000")
+            .set("message.timeout.ms", &timeout_ms.to_string())
             .set("queue.buffering.max.messages", "100000")
             .set("queue.buffering.max.ms", "20")
             .set("compression.type", "lz4");
@@ -135,7 +181,8 @@ impl LiveKafkaProducer {
             record = record.key(k);
         }
 
-        match self.producer.send(record, Duration::from_secs(5)).await {
+        let queue_wait = Duration::from_millis(self.config.effective_message_timeout_ms().min(5_000));
+        match self.producer.send(record, queue_wait).await {
             Ok(_) => Ok(()),
             Err((e, _)) => Err(anyhow::anyhow!("Kafka delivery error: {}", e)),
         }

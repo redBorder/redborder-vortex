@@ -521,3 +521,46 @@ fn test_daemon_config_merge_redis_endpoint_switching_and_blank_sentinel_nodes() 
         })
     );
 }
+
+#[test]
+fn test_daemon_config_kafka_message_timeout_ms_parsing_and_merge() {
+    let dir = std::env::temp_dir().join(format!(
+        "vortex_kafka_timeout_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let cfg_path = dir.join("vortex.yml");
+    fs::write(
+        &cfg_path,
+        r#"
+kafka.message_timeout_ms: 120000
+kafka.auto_key_mac_topics:
+  - rb_location
+"#,
+    )
+    .unwrap();
+
+    let loaded = DaemonConfig::load_from_file(&cfg_path).unwrap();
+    assert_eq!(loaded.kafka_message_timeout_ms, Some(120_000));
+
+    let mut base = DaemonConfig {
+        kafka_message_timeout_ms: Some(60_000),
+        ..Default::default()
+    };
+    base.merge(DaemonConfig::default());
+    assert_eq!(
+        base.kafka_message_timeout_ms,
+        Some(60_000),
+        "Merge with None must preserve base kafka.message_timeout_ms"
+    );
+
+    base.merge(DaemonConfig {
+        kafka_message_timeout_ms: Some(90_000),
+        ..Default::default()
+    });
+    assert_eq!(base.kafka_message_timeout_ms, Some(90_000));
+
+    let _ = fs::remove_dir_all(&dir);
+}

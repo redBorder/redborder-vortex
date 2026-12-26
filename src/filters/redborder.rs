@@ -2566,13 +2566,15 @@ impl Filter for ThreatIntelligenceFilter {
                 if !all_sources.is_empty() {
                     event.set("ti_sources", all_sources.join(","));
                 }
-                // Details for the ti pipeline (ti_detections), which removes them
-                event.set("ti_matches", Value::Array(matches));
+                // Details for the ti pipeline (ti_detections). In @metadata: the
+                // pipeline output sends them with the event, but the outputs
+                // do not write them (the *_post topics do not need them)
+                event.set(TI_META_MATCHES, Value::Array(matches));
                 if let Some(ref ds) = self.datasource {
-                    event.set("ti_datasource", ds.clone());
+                    event.set(TI_META_DATASOURCE, ds.clone());
                 }
                 if let Some(priority) = sensor_policy.and_then(|p| p.incident_priority.clone()) {
-                    event.set("ti_incident_priority", priority);
+                    event.set(TI_META_INCIDENT_PRIORITY, priority);
                 }
             }
         } else {
@@ -2608,6 +2610,12 @@ pub fn parse_ti_value(stored: &str) -> (f64, Vec<String>) {
     (weight, sources)
 }
 
+/// Matches, Druid datasource and incident priority of a malicious event,
+/// written by threat_intelligence for ti_detections
+pub const TI_META_MATCHES: &str = "[@metadata][ti_matches]";
+pub const TI_META_DATASOURCE: &str = "[@metadata][ti_datasource]";
+pub const TI_META_INCIDENT_PRIORITY: &str = "[@metadata][ti_incident_priority]";
+
 /// Fields of an event copied to its detections (the ones it has)
 const TI_DETECTION_FIELDS: &[&str] = &[
     "timestamp", "sensor_name", "sensor_uuid", "sensor_ip", "type", "src", "dst", "src_port",
@@ -2619,9 +2627,9 @@ const TI_DETECTION_FIELDS: &[&str] = &[
     "campus_uuid", "building", "building_uuid", "floor", "floor_uuid", "client_mac",
 ];
 
-/// Turns an event with threat intelligence matches (ti_matches, written by
-/// threat_intelligence) into one detection event per matched indicator, for
-/// the rb_ti datasource. The original event is dropped.
+/// Turns an event with threat intelligence matches ([@metadata][ti_matches],
+/// written by threat_intelligence) into one detection event per matched
+/// indicator, for the rb_ti datasource. The original event is dropped.
 #[derive(Debug, Clone, Default)]
 pub struct TiDetectionsFilter {
     pub fields: Vec<String>,
@@ -2643,7 +2651,7 @@ impl TiDetectionsFilter {
 
 impl Filter for TiDetectionsFilter {
     fn process(&self, event: Event, _state: &StateStore) -> anyhow::Result<Vec<Event>> {
-        let Some(Value::Array(matches)) = event.get("ti_matches").cloned() else {
+        let Some(Value::Array(matches)) = event.get(TI_META_MATCHES).cloned() else {
             return Ok(Vec::new());
         };
         let mut out = Vec::with_capacity(matches.len());
@@ -2662,9 +2670,19 @@ impl Filter for TiDetectionsFilter {
                     .unwrap_or(0);
                 det.set("timestamp", now);
             }
-            for key in ["ti_policy_id", "ti_policy_name", "ti_datasource", "ti_incident_priority"] {
+            for key in ["ti_policy_id", "ti_policy_name"] {
                 if let Some(v) = event.get(key) {
                     det.set(key, v.clone());
+                }
+            }
+            // A field of the detection: Druid dimension and the priority of
+            // its incident (ti_20_incident_enrichment)
+            for (from, to) in [
+                (TI_META_DATASOURCE, "ti_datasource"),
+                (TI_META_INCIDENT_PRIORITY, "ti_incident_priority"),
+            ] {
+                if let Some(v) = event.get(from) {
+                    det.set(to, v.clone());
                 }
             }
             for (from, to) in [

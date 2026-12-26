@@ -1217,3 +1217,162 @@ fn test_compiled_pipeline_direct() {
     assert_eq!(out[0].0, "rb_test_out");
     assert_eq!(out[0].1.get("ok"), Some(&json!("yes")));
 }
+
+/// The output of a pipeline with threat intelligence (output_kafka_namespace of
+/// cookbook-rb-vortex): the malicious events that are not discarded go also to
+/// the ti pipeline, which makes the detections. The *_post topics do not get
+/// the details of the matches (@metadata), and the discarded events (sensors
+/// blocked by the license) make no detections
+#[tokio::test]
+async fn test_ti_pipeline_detections_and_discarded_events() {
+    let tmp_path = std::env::temp_dir().join(format!("vortex_ti_{}", uuid::Uuid::new_v4()));
+    let netflow_dir = tmp_path.join("pipelines").join("netflow");
+    let ti_dir = tmp_path.join("pipelines").join("ti");
+    fs::create_dir_all(&netflow_dir).unwrap();
+    fs::create_dir_all(&ti_dir).unwrap();
+    fs::write(
+        netflow_dir.join("00_pipeline.conf"),
+        r#"
+        input {
+          pipeline {
+            address => "netflow-entry"
+          }
+        }
+        output {
+          if [ti_category] == "malicious" and [discard] != "true" {
+            pipeline {
+              send_to => ["ti"]
+            }
+          }
+          if [discard] and [discard] == "true" {
+            kafka {
+              topic_id => "rb_flow_post_discard"
+              bootstrap_servers => "127.0.0.1:9092"
+            }
+          } else {
+            kafka {
+              topic_id => "rb_flow_post"
+              bootstrap_servers => "127.0.0.1:9092"
+            }
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        ti_dir.join("00_pipeline.conf"),
+        r#"
+        input {
+          pipeline {
+            address => "ti"
+          }
+        }
+        filter {
+          ti_detections {
+          }
+        }
+        output {
+          kafka {
+            topic_id => "rb_ti_post"
+            bootstrap_servers => "127.0.0.1:9092"
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_path.join("pipelines.yml"),
+        format!(
+            "- pipeline.id: netflow\n  path.config: \"{}/*.conf\"\n  pipeline.workers: 1\n- pipeline.id: ti\n  path.config: \"{}/*.conf\"\n  pipeline.workers: 1\n",
+            netflow_dir.display(),
+            ti_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let state = Arc::new(StateStore::new_standalone());
+    let mut engine = VortexEngine::from_pipelines_yml(
+        &tmp_path.join("pipelines.yml"),
+        Some(&tmp_path),
+        state.clone(),
+        "test-node".to_string(),
+    )
+    .expect("Engine should compile the netflow and ti pipelines");
+    engine.wire_pipeline_channels();
+    let engine = Arc::new(engine);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handles = VortexEngine::spawn_pipeline_workers(engine.clone(), shutdown_rx);
+
+    // A malicious event as threat_intelligence leaves it
+    let malicious = |id: i64, discard: bool| {
+        let mut ev = Event::new();
+        ev.set("flow_id", id);
+        ev.set("sensor_name", "router");
+        ev.set("timestamp", 1_700_000_000);
+        ev.set("lan_ip", "203.0.113.9");
+        ev.set("ti_category", "malicious");
+        ev.set("ti_policy_id", "1");
+        ev.set(
+            "[@metadata][ti_matches]",
+            json!([{ "field": "lan_ip", "type": "ip", "value": "203.0.113.9", "score": 100.0, "sources": "Blacklist" }]),
+        );
+        ev.set("[@metadata][ti_datasource]", "rb_flow");
+        ev.set("[@metadata][ti_incident_priority]", "high");
+        if discard {
+            ev.set("discard", "true");
+        }
+        ev
+    };
+    let sender = engine.get_pipeline_sender("netflow-entry").unwrap();
+    sender.send(malicious(1, false)).unwrap();
+    sender.send(malicious(2, true)).unwrap();
+    let mut clean = Event::new();
+    clean.set("flow_id", 3);
+    clean.set("ti_category", "clean");
+    sender.send(clean).unwrap();
+
+    let sink = |pipeline: &str, topic: &str| {
+        engine.pipelines.get(pipeline).unwrap().outputs.iter().find_map(|o| match o {
+            redborder_vortex::outputs::OutputSink::Kafka(k) if k.topic_id == topic => Some(k.clone()),
+            _ => None,
+        })
+    };
+    let post = sink("netflow", "rb_flow_post").expect("rb_flow_post output");
+    let discard = sink("netflow", "rb_flow_post_discard").expect("rb_flow_post_discard output");
+    let ti = sink("ti", "rb_ti_post").expect("rb_ti_post output");
+    let start = std::time::Instant::now();
+    while (post.emitted_events().len() < 2 || discard.emitted_events().is_empty() || ti.emitted_events().is_empty())
+        && start.elapsed() < std::time::Duration::from_secs(2)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Some time for an unexpected detection of the discarded event
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // rb_flow_post: the malicious and the clean events, without the details
+    let published = post.emitted_events();
+    assert_eq!(published.len(), 2);
+    for ev in &published {
+        let json: Value = serde_json::from_str(&ev.to_json_string().unwrap()).unwrap();
+        assert!(json.get("@metadata").is_none());
+        for field in ["ti_matches", "ti_datasource", "ti_incident_priority"] {
+            assert!(json.get(field).is_none(), "{} in rb_flow_post", field);
+        }
+    }
+    // The discarded event goes to its topic and makes no detection
+    assert_eq!(discard.emitted_events().len(), 1);
+    assert_eq!(discard.emitted_events()[0].get_i64("flow_id"), Some(2));
+    let detections = ti.emitted_events();
+    assert_eq!(detections.len(), 1, "only the event that is not discarded");
+    let d = &detections[0];
+    assert_eq!(d.get_str("ti_value").as_deref(), Some("203.0.113.9"));
+    assert_eq!(d.get_str("ti_datasource").as_deref(), Some("rb_flow"));
+    assert_eq!(d.get_str("ti_incident_priority").as_deref(), Some("high"));
+    assert_eq!(d.get_str("sensor_name").as_deref(), Some("router"));
+
+    let _ = shutdown_tx.send(true);
+    for h in handles {
+        let _ = h.await;
+    }
+    let _ = fs::remove_dir_all(&tmp_path);
+}

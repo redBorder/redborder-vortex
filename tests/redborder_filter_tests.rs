@@ -1807,9 +1807,20 @@ fn test_threat_intelligence_detections_and_incident_priority() {
     assert_eq!(ev.get_str("ti_indicators").as_deref(), Some("lan_ip, host"));
     assert_eq!(ev.get("ti_average_score").and_then(|v| v.as_f64()), Some(87.5));
     assert_eq!(ev.get_str("ti_sources").as_deref(), Some("Greensnow,redborder - MISP"));
-    assert_eq!(ev.get_str("ti_datasource").as_deref(), Some("rb_flow"));
-    assert_eq!(ev.get_str("ti_incident_priority").as_deref(), Some("critical"));
-    assert_eq!(ev.get("ti_matches").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+    // The details for ti_detections go in @metadata: the outputs do not write them
+    assert_eq!(ev.get_str("[@metadata][ti_datasource]").as_deref(), Some("rb_flow"));
+    assert_eq!(ev.get_str("[@metadata][ti_incident_priority]").as_deref(), Some("critical"));
+    assert_eq!(
+        ev.get("[@metadata][ti_matches]").and_then(|v| v.as_array()).map(|a| a.len()),
+        Some(2)
+    );
+    for field in ["ti_matches", "ti_datasource", "ti_incident_priority"] {
+        assert!(ev.get(field).is_none(), "{} in the event", field);
+    }
+    let published: serde_json::Value = serde_json::from_str(&ev.to_json_string().unwrap()).unwrap();
+    assert!(published.get("@metadata").is_none());
+    assert!(published.get("ti_matches").is_none());
+    assert_eq!(published.get("ti_category").and_then(|v| v.as_str()), Some("malicious"));
 
     // One detection per matched indicator
     let det = TiDetectionsFilter::from_block(&plugin_from("filter { ti_detections { } }"));
@@ -1823,7 +1834,10 @@ fn test_threat_intelligence_detections_and_incident_priority() {
     assert_eq!(d.get_str("ti_sources").as_deref(), Some("Greensnow,redborder - MISP"));
     assert_eq!(d.get_str("sensor_name").as_deref(), Some("router"));
     assert_eq!(d.get_i64("timestamp"), Some(1_700_000_000));
+    assert_eq!(d.get_str("ti_datasource").as_deref(), Some("rb_flow"));
+    assert_eq!(d.get_str("ti_incident_priority").as_deref(), Some("critical"));
     assert!(d.get("ti_matches").is_none());
+    assert!(d.get("@metadata").is_none());
     assert_eq!(detections[1].get_str("ti_value").as_deref(), Some("evil.example.com"));
 
     // incident_priority from a field of the event

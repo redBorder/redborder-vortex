@@ -1622,3 +1622,131 @@ fn test_intrusion_filter_enrichment_and_pipeline() {
 }
 
 
+
+#[test]
+fn test_incident_enrichment_mail_quarantine_grouping() {
+    use redborder_vortex::config::ast::{eval_expr, Statement};
+    use redborder_vortex::config::parse_logstash_conf;
+
+    // The configuration of cookbook-rb-vortex (mailgw/98_incident_enrichment.conf)
+    let conf = r#"
+    filter {
+      if [action] == "QUARANTINE" and ![incident_uuid] {
+        incident_enrichment {
+          incident_fields => ["email_id", "email_sender", "hash", "url"]
+          source => "Malware"
+          incident_priority => "High"
+          name_template => "Quarantined mail from %{email_sender}"
+          cache_expiration => 86400
+          field_scores => {
+            "email_id" => 100
+            "email_sender" => 100
+            "hash" => 100
+            "url" => 100
+          }
+          field_map => {
+            "email_id" => "mail_id"
+            "email_sender" => "mail_sender"
+            "hash" => "mail_hash"
+            "url" => "mail_url"
+          }
+        }
+      }
+    }
+    "#;
+
+    let parsed = parse_logstash_conf(conf).expect("parse conf");
+    let (expr, block) = match &parsed.filters[0] {
+        Statement::Conditional(c) => {
+            let (expr, body) = &c.branches[0];
+            match &body[0] {
+                Statement::Plugin(block) => (expr.clone(), block.clone()),
+                _ => panic!("incident_enrichment expected"),
+            }
+        }
+        _ => panic!("conditional expected"),
+    };
+    let filter = IncidentEnrichmentFilter::from_block(&block);
+    assert_eq!(filter.cache_expiration, 86400);
+    assert_eq!(filter.incident_priority.as_deref(), Some("high"));
+    let state = StateStore::new_standalone();
+
+    let mail = |action: &str, id: &str, sender: &str, key: &str, value: &str| {
+        let mut ev = Event::new();
+        ev.set("action", action);
+        ev.set("email_id", id);
+        ev.set("email_sender", sender);
+        ev.set(key, value);
+        ev.set("type", "mail-gw");
+        ev
+    };
+    // Runs the conditional and the filter, as the pipeline does
+    let run = |ev: Event| -> Option<String> {
+        if !eval_expr(&expr, &ev) {
+            return None;
+        }
+        let out = filter.process(ev, &state).unwrap();
+        assert_eq!(out.len(), 1);
+        out[0].get_str("incident_uuid").map(|s| s.to_string())
+    };
+
+    // 1. A forwarded mail never opens an incident
+    assert!(run(mail("FORWARD", "m0", "a@example.org", "hash", "h0")).is_none());
+
+    // 2. The first file of a quarantined mail opens it, with no malware_score
+    let uuid1 = run(mail("QUARANTINE", "m1", "a@example.org", "hash", "h1")).expect("incident");
+    let raw = state
+        .get_raw_kv(&format!("rbincident:incident:{}", uuid1))
+        .unwrap()
+        .expect("incident for redborder-mem2incident");
+    let inc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(inc["name"], "Quarantined mail from a@example.org");
+    assert_eq!(inc["priority"], "high");
+    assert_eq!(inc["source"], "Malware");
+    assert_eq!(inc["malware_hash"], "h1");
+    // own keys: they do not mix with the sha256 ones of the malware pipeline
+    assert_eq!(
+        state.get_raw_kv("rbincident:mail_hash:h1").unwrap(),
+        Some(uuid1.clone())
+    );
+    assert!(state.get_raw_kv("rbincident:hash:h1").unwrap().is_none());
+
+    // 3. The url of the same mail, another mail of the same sender and a mail of
+    //    another sender with the same attachment join it
+    assert_eq!(
+        run(mail(
+            "QUARANTINE",
+            "m1",
+            "a@example.org",
+            "url",
+            "http://evil.example/x"
+        )),
+        Some(uuid1.clone())
+    );
+    assert_eq!(
+        run(mail("QUARANTINE", "m2", "a@example.org", "hash", "h2")),
+        Some(uuid1.clone())
+    );
+    assert_eq!(
+        run(mail("QUARANTINE", "m3", "b@example.org", "hash", "h1")),
+        Some(uuid1.clone())
+    );
+
+    // 4. A quarantined mail of an unrelated sender and attachment opens another one
+    let uuid2 = run(mail("QUARANTINE", "m4", "c@example.org", "hash", "h9")).expect("incident");
+    assert_ne!(uuid1, uuid2);
+
+    // 5. Without the sender the name falls back to the default of the source
+    let mut ev = Event::new();
+    ev.set("action", "QUARANTINE");
+    ev.set("email_id", "m5");
+    ev.set("hash", "h5");
+    ev.set("file_name", "x.exe");
+    let uuid3 = run(ev).expect("incident");
+    let raw = state
+        .get_raw_kv(&format!("rbincident:incident:{}", uuid3))
+        .unwrap()
+        .unwrap();
+    let inc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(inc["name"], "Quarantined mail from");
+}

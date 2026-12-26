@@ -2535,6 +2535,12 @@ pub struct IncidentEnrichmentFilter {
     pub incidents_priority_filter: Option<String>,
     pub malware_score_threshold: f64,
     pub cache_expiration: u64,
+    /// Name of the new incidents, with %{field} of the event (the source
+    /// default when it is not set or renders empty)
+    pub name_template: Option<String>,
+    /// Fixed priority of the new incidents. Every event that reaches the filter
+    /// can open one: the pipeline chooses the events with its conditionals
+    pub incident_priority: Option<String>,
 }
 
 impl Default for IncidentEnrichmentFilter {
@@ -2581,6 +2587,8 @@ impl Default for IncidentEnrichmentFilter {
             incidents_priority_filter: None,
             malware_score_threshold: 50.0,
             cache_expiration: 600,
+            name_template: None,
+            incident_priority: None,
         }
     }
 }
@@ -2616,6 +2624,12 @@ impl IncidentEnrichmentFilter {
         }
         if let Some(exp) = block.get_setting("cache_expiration").and_then(|v| v.as_i64()) {
             filter.cache_expiration = exp as u64;
+        }
+        if let Some(t) = block.get_str("name_template").filter(|t| !t.trim().is_empty()) {
+            filter.name_template = Some(t.to_string());
+        }
+        if let Some(p) = block.get_str("incident_priority").filter(|p| !p.trim().is_empty()) {
+            filter.incident_priority = Some(p.trim().to_lowercase());
         }
         if let Some(scores) = block.get_map("field_scores") {
             for (k, v) in scores {
@@ -2695,6 +2709,12 @@ impl IncidentEnrichmentFilter {
     }
 
     fn get_name(&self, event: &Event) -> String {
+        if let Some(ref template) = self.name_template {
+            let name = event.interpolate(template).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
         if self.source.eq_ignore_ascii_case("Malware") {
             let file_name = event.get_str("file_name").unwrap_or_else(|| "unknown file".to_string());
             format!("Malware detected in {}", file_name)
@@ -2797,7 +2817,10 @@ impl IncidentEnrichmentFilter {
 impl Filter for IncidentEnrichmentFilter {
     fn process(&self, mut event: Event, state: &StateStore) -> anyhow::Result<Vec<Event>> {
         let prefix = self.get_key_prefix(&event);
-        let priority = self.get_priority(&event);
+        let priority = self
+            .incident_priority
+            .clone()
+            .unwrap_or_else(|| self.get_priority(&event));
         let malware_score = event
             .get("malware_score")
             .and_then(|v| v.as_f64())
@@ -2855,7 +2878,9 @@ impl Filter for IncidentEnrichmentFilter {
                     let _ = state.set_raw_kv(&cache_key, &matched_uuid, Some(self.cache_expiration));
                 }
             }
-        } else if self.is_required_priority_or_above(&priority, malware_score) {
+        } else if self.incident_priority.is_some()
+            || self.is_required_priority_or_above(&priority, malware_score)
+        {
             // New incident creation
             let new_uuid = uuid::Uuid::new_v4().to_string();
 

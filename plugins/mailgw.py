@@ -29,6 +29,31 @@ _CIRCUIT_BREAKER_SECS = 30.0
 QUARANTINE_SET = "mailQuarantine"
 OBJECT_SETS = {"file": ("hashScores", "hash", "hash"), "url": ("urlScores", "url", "url")}
 
+# message and priority of the file and url events, from the status that the
+# gateway gives each object (object_status). The message is the signature of
+# the event in the incidents, so it names the reason, never the object.
+OBJECT_MESSAGES = {
+    "file": {
+        "FILETYPE_FILTER": ("Mail attachment of a blocked file type", "medium"),
+        "SIZE_FILTER": ("Mail attachment over the size limit", "low"),
+        "SIZE_S3_FILTER": ("Mail attachment too big for analysis", "info"),
+        "DIRTY": ("Malicious mail attachment", "high"),
+        "UNKNOWN": ("Mail attachment without reputation", "info"),
+        "CLEAN": ("Clean mail attachment", "info"),
+    },
+    "url": {
+        "DIRTY": ("Malicious url in a mail", "high"),
+        "UNKNOWN": ("Url in a mail without reputation", "info"),
+        "CLEAN": ("Clean url in a mail", "info"),
+    },
+}
+LISTED_MESSAGES = {
+    ("file", "DIRTY", "black"): "Blacklisted mail attachment",
+    ("file", "CLEAN", "white"): "Whitelisted mail attachment",
+    ("url", "DIRTY", "black"): "Blacklisted url in a mail",
+    ("url", "CLEAN", "white"): "Whitelisted url in a mail",
+}
+
 
 def register(config):
     global _CONFIG
@@ -106,6 +131,18 @@ def _update_times(sock, ns, kind, key, timestamp):
     m._as_put_bins(sock, ns, set_name, key, bins)
 
 
+def _describe(event, event_type, list_type):
+    """Sets message and priority from object_status. Events of older gateways,
+    without it, or that already carry a message are left as they are."""
+    status = str(event.get("object_status") or "").upper()
+    known = OBJECT_MESSAGES.get(event_type, {}).get(status)
+    if not known or event.get("message"):
+        return
+    message, priority = known
+    event.set("message", LISTED_MESSAGES.get((event_type, status, list_type), message))
+    event.set("priority", priority)
+
+
 def _object_event(event, cfg):
     event_type = event.get("event_type")
     score_set, key_field, kind = OBJECT_SETS[event_type]
@@ -123,6 +160,7 @@ def _object_event(event, cfg):
     score, list_type = _score(results.get((score_set, str(key)), {}))
     event.set(kind + "_score", score)
     event.set(kind + "_list_type", list_type)
+    _describe(event, event_type, list_type)
 
     if src:
         ip_score, ip_list_type = _score(results.get(("ipScores", str(src)), {}))

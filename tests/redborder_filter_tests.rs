@@ -5,7 +5,7 @@ use redborder_vortex::filters::create_filter;
 use redborder_vortex::filters::redborder::{
     ruby_pack_hex, ApstateFilter, DruidMetricsFilter, IncidentEnrichmentFilter, LocationFilter,
     MacScramblingFilter, MacVendorsEnrichFilter, MobilityFilter, NetflowEnrichFilter, NmspFilter,
-    RadiusFilter, ThreatIntelligenceFilter,
+    RadiusFilter, ThreatIntelligenceFilter, TiDetectionsFilter,
 };
 use redborder_vortex::filters::Filter;
 use redborder_vortex::state::{
@@ -1749,4 +1749,113 @@ fn test_incident_enrichment_mail_quarantine_grouping() {
         .unwrap();
     let inc: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(inc["name"], "Quarantined mail from");
+}
+
+fn plugin_from(conf: &str) -> redborder_vortex::config::ast::PluginBlock {
+    let parsed = parse_logstash_conf(conf).expect("parse conf");
+    match &parsed.filters[0] {
+        Statement::Plugin(block) => block.clone(),
+        _ => panic!("expected a plugin"),
+    }
+}
+
+#[test]
+fn test_threat_intelligence_detections_and_incident_priority() {
+    let state = StateStore::new_standalone();
+    // Values of the webui: weight|sources, indicators in lower case
+    state
+        .set_kv("rbti:7:ip:m:203.0.113.9", "0.75|Greensnow,redborder - MISP", None)
+        .unwrap();
+    state.set_kv("rbti:7:domain:m:evil.example.com", "1", None).unwrap();
+    state.set_kv("rbti:7:ip:m:198.51.100.1", "0.2|Low", None).unwrap();
+
+    let ti = ThreatIntelligenceFilter::from_block(&plugin_from(
+        r#"
+    filter {
+      threat_intelligence {
+        datasource => "rb_flow"
+        sensors_policies => {
+          "router" => {
+            "id" => 7
+            "name" => "Corp"
+            "threshold_ip" => 50
+            "threshold_domain" => 0
+            "incidents" => true
+            "incident_priority" => "Critical"
+          }
+        }
+        indicators_mapping => {
+          "lan_ip" => "ip"
+          "wan_ip" => "ip"
+          "host" => "domain"
+        }
+      }
+    }
+    "#,
+    ));
+
+    let mut event = Event::new();
+    event.set("sensor_name", "router");
+    event.set("timestamp", 1_700_000_000);
+    event.set("lan_ip", "203.0.113.9");
+    event.set("wan_ip", "198.51.100.1"); // weight 0.2 -> 20 < threshold 50
+    event.set("host", "EVIL.example.com"); // looked up in lower case
+    let out = ti.process(event, &state).unwrap();
+    assert_eq!(out.len(), 1);
+    let ev = &out[0];
+    assert_eq!(ev.get_str("ti_category").as_deref(), Some("malicious"));
+    assert_eq!(ev.get_str("ti_indicators").as_deref(), Some("lan_ip, host"));
+    assert_eq!(ev.get("ti_average_score").and_then(|v| v.as_f64()), Some(87.5));
+    assert_eq!(ev.get_str("ti_sources").as_deref(), Some("Greensnow,redborder - MISP"));
+    assert_eq!(ev.get_str("ti_datasource").as_deref(), Some("rb_flow"));
+    assert_eq!(ev.get_str("ti_incident_priority").as_deref(), Some("critical"));
+    assert_eq!(ev.get("ti_matches").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+
+    // One detection per matched indicator
+    let det = TiDetectionsFilter::from_block(&plugin_from("filter { ti_detections { } }"));
+    let detections = det.process(ev.clone(), &state).unwrap();
+    assert_eq!(detections.len(), 2);
+    let d = &detections[0];
+    assert_eq!(d.get_str("ti_field").as_deref(), Some("lan_ip"));
+    assert_eq!(d.get_str("ti_type").as_deref(), Some("ip"));
+    assert_eq!(d.get_str("ti_value").as_deref(), Some("203.0.113.9"));
+    assert_eq!(d.get("ti_score").and_then(|v| v.as_f64()), Some(75.0));
+    assert_eq!(d.get_str("ti_sources").as_deref(), Some("Greensnow,redborder - MISP"));
+    assert_eq!(d.get_str("sensor_name").as_deref(), Some("router"));
+    assert_eq!(d.get_i64("timestamp"), Some(1_700_000_000));
+    assert!(d.get("ti_matches").is_none());
+    assert_eq!(detections[1].get_str("ti_value").as_deref(), Some("evil.example.com"));
+
+    // incident_priority from a field of the event
+    let inc = IncidentEnrichmentFilter::from_block(&plugin_from(
+        r#"
+    filter {
+      incident_enrichment {
+        incident_fields => ["ti_value"]
+        source => "Threat Intelligence"
+        incident_priority => "%{ti_incident_priority}"
+        name_template => "Threat intelligence: %{ti_type} %{ti_value}"
+        field_scores => { "ti_value" => 100 }
+      }
+    }
+    "#,
+    ));
+    let with_incident = inc.process(d.clone(), &state).unwrap();
+    assert!(with_incident[0].get_str("incident_uuid").is_some());
+
+    // A clean event has no matches: no detections
+    let mut clean = Event::new();
+    clean.set("sensor_name", "router");
+    clean.set("lan_ip", "10.0.0.1");
+    let clean_out = ti.process(clean, &state).unwrap();
+    assert_eq!(clean_out[0].get_str("ti_category").as_deref(), Some("clean"));
+    assert!(det.process(clean_out[0].clone(), &state).unwrap().is_empty());
+}
+
+#[test]
+fn test_parse_ti_value() {
+    use redborder_vortex::filters::redborder::parse_ti_value;
+    assert_eq!(parse_ti_value("0.5|A,B"), (0.5, vec!["A".to_string(), "B".to_string()]));
+    assert_eq!(parse_ti_value("1"), (1.0, vec![]));
+    assert_eq!(parse_ti_value("garbage"), (1.0, vec![]));
 }

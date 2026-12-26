@@ -2134,6 +2134,8 @@ pub struct SensorPolicy {
     pub id: String,
     pub name: String,
     pub thresholds: HashMap<String, f64>,
+    /// Priority of the incidents of its detections (None: no incidents)
+    pub incident_priority: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2146,6 +2148,8 @@ pub struct ThreatIntelligenceFilter {
     pub memcached_addrs: Vec<std::net::SocketAddr>,
     pub sensors_policies: HashMap<String, SensorPolicy>,
     pub key_prefix: String,
+    /// Druid datasource of the events (ti_datasource of the detections)
+    pub datasource: Option<String>,
     cache: std::sync::Arc<dashmap::DashMap<String, (Option<String>, std::time::Instant)>>,
     conn: std::sync::Arc<std::sync::Mutex<Option<MemcachedConn>>>,
     circuit_breaker_until: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2169,6 +2173,7 @@ impl Default for ThreatIntelligenceFilter {
             memcached_addrs: Vec::new(),
             sensors_policies: HashMap::new(),
             key_prefix: "rbti".to_string(),
+            datasource: None,
             cache: std::sync::Arc::new(dashmap::DashMap::new()),
             conn: std::sync::Arc::new(std::sync::Mutex::new(None)),
             circuit_breaker_until: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2352,6 +2357,9 @@ impl ThreatIntelligenceFilter {
         if let Some(prefix) = block.get_str("key_prefix") {
             filter.key_prefix = prefix.to_string();
         }
+        if let Some(ds) = block.get_str("datasource").filter(|d| !d.trim().is_empty()) {
+            filter.datasource = Some(ds.trim().to_string());
+        }
         if let Some(servers) = block.get_string_list("memcached_servers") {
             use std::net::ToSocketAddrs;
             for s in &servers {
@@ -2367,7 +2375,28 @@ impl ThreatIntelligenceFilter {
                     let mut id = "1".to_string();
                     let mut name = sensor_name.clone();
                     let mut thresholds = HashMap::new();
+                    let mut incidents = false;
+                    let mut incident_priority = None;
                     for (k, v) in entries {
+                        if k == "incidents" {
+                            incidents = match v {
+                                crate::config::ast::ConfigValue::Bool(b) => b,
+                                crate::config::ast::ConfigValue::Integer(n) => n != 0,
+                                crate::config::ast::ConfigValue::String(ref s)
+                                | crate::config::ast::ConfigValue::Identifier(ref s) => {
+                                    matches!(s.trim().to_lowercase().as_str(), "true" | "1" | "yes")
+                                }
+                                _ => false,
+                            };
+                            continue;
+                        }
+                        if k == "incident_priority" {
+                            incident_priority = v
+                                .as_str()
+                                .map(|s| s.trim().to_lowercase())
+                                .filter(|s| !s.is_empty());
+                            continue;
+                        }
                         if k == "id" {
                             if let Some(s) = v.as_str() {
                                 id = s.to_string();
@@ -2391,12 +2420,18 @@ impl ThreatIntelligenceFilter {
                             thresholds.insert(ind_type, val);
                         }
                     }
+                    let incident_priority = if incidents {
+                        Some(incident_priority.unwrap_or_else(|| "high".to_string()))
+                    } else {
+                        None
+                    };
                     filter.sensors_policies.insert(
                         sensor_name.clone(),
                         SensorPolicy {
                             id,
                             name,
                             thresholds,
+                            incident_priority,
                         },
                     );
                 }
@@ -2443,9 +2478,14 @@ impl Filter for ThreatIntelligenceFilter {
         let mut malicious_candidates = Vec::new();
 
         for (field, ind_type) in &self.indicator_fields {
-            let Some(val) = event.get_str(field).filter(|s| !s.is_empty()) else {
+            let Some(raw) = event.get_str(field) else {
                 continue;
             };
+            // The webui keeps the indicators in lower case
+            let val = raw.trim().to_lowercase();
+            if val.is_empty() {
+                continue;
+            }
 
             let clean_key = format!("{}:{}:{}:c:{}", self.key_prefix, policy_id, ind_type, val);
             if self.lookup_key(&clean_key, state).is_some() {
@@ -2454,17 +2494,19 @@ impl Filter for ThreatIntelligenceFilter {
             }
 
             let mal_key = format!("{}:{}:{}:m:{}", self.key_prefix, policy_id, ind_type, val);
-            if let Some(weight_str) = self.lookup_key(&mal_key, state) {
-                let weight = weight_str.parse::<f64>().unwrap_or(1.0);
-                malicious_candidates.push((field.clone(), ind_type.clone(), val.to_string(), weight));
+            if let Some(stored) = self.lookup_key(&mal_key, state) {
+                let (weight, sources) = parse_ti_value(&stored);
+                malicious_candidates.push((field.clone(), ind_type.clone(), val, weight, sources));
             }
         }
 
         let mut malicious_matched = Vec::new();
         let mut total_score = 0.0;
         let mut legacy_indicators = Vec::new();
+        let mut matches = Vec::new();
+        let mut all_sources: Vec<String> = Vec::new();
 
-        for (field, ind_type, val, weight) in malicious_candidates {
+        for (field, ind_type, val, weight, sources) in malicious_candidates {
             if clean_indicators.contains(&field) {
                 continue;
             }
@@ -2482,6 +2524,19 @@ impl Filter for ThreatIntelligenceFilter {
             if score >= threshold {
                 malicious_matched.push(field.clone());
                 total_score += score;
+                let score = (score * 100.0).round() / 100.0;
+                for src in &sources {
+                    if !all_sources.contains(src) {
+                        all_sources.push(src.clone());
+                    }
+                }
+                matches.push(json!({
+                    "field": field,
+                    "type": ind_type,
+                    "value": val,
+                    "score": score,
+                    "sources": sources.join(","),
+                }));
                 legacy_indicators.push(json!({
                     "field": field,
                     "type": ind_type,
@@ -2508,6 +2563,17 @@ impl Filter for ThreatIntelligenceFilter {
                 let avg_score = ((total_score / count) * 100.0).round() / 100.0;
                 event.set("ti_average_score", avg_score);
                 event.set("ti_indicators", malicious_matched.join(", "));
+                if !all_sources.is_empty() {
+                    event.set("ti_sources", all_sources.join(","));
+                }
+                // Details for the ti pipeline (ti_detections), which removes them
+                event.set("ti_matches", Value::Array(matches));
+                if let Some(ref ds) = self.datasource {
+                    event.set("ti_datasource", ds.clone());
+                }
+                if let Some(priority) = sensor_policy.and_then(|p| p.incident_priority.clone()) {
+                    event.set("ti_incident_priority", priority);
+                }
             }
         } else {
             let category = event
@@ -2523,6 +2589,98 @@ impl Filter for ThreatIntelligenceFilter {
         }
 
         Ok(vec![event])
+    }
+}
+
+/// A value of the webui: "<weight>|<source>,<source>" (older writers stored
+/// only the weight). A value that is not a number counts as weight 1.
+pub fn parse_ti_value(stored: &str) -> (f64, Vec<String>) {
+    let (weight, sources) = match stored.split_once('|') {
+        Some((w, s)) => (w, s),
+        None => (stored, ""),
+    };
+    let weight = weight.trim().parse::<f64>().unwrap_or(1.0);
+    let sources = sources
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (weight, sources)
+}
+
+/// Fields of an event copied to its detections (the ones it has)
+const TI_DETECTION_FIELDS: &[&str] = &[
+    "timestamp", "sensor_name", "sensor_uuid", "sensor_ip", "type", "src", "dst", "src_port",
+    "dst_port", "l4_proto", "lan_ip", "wan_ip", "lan_l4_port", "wan_l4_port", "host", "url",
+    "sha256", "hash", "file_name", "email_id", "email_sender", "email_destination", "msg",
+    "sig_id", "source", "target", "fromhost_ip", "application_id_name", "direction", "action",
+    "service_provider", "service_provider_uuid", "namespace", "namespace_uuid", "organization",
+    "organization_uuid", "deployment", "deployment_uuid", "market", "market_uuid", "campus",
+    "campus_uuid", "building", "building_uuid", "floor", "floor_uuid", "client_mac",
+];
+
+/// Turns an event with threat intelligence matches (ti_matches, written by
+/// threat_intelligence) into one detection event per matched indicator, for
+/// the rb_ti datasource. The original event is dropped.
+#[derive(Debug, Clone, Default)]
+pub struct TiDetectionsFilter {
+    pub fields: Vec<String>,
+}
+
+impl TiDetectionsFilter {
+    pub fn from_block(block: &PluginBlock) -> Self {
+        let mut fields: Vec<String> = TI_DETECTION_FIELDS.iter().map(|f| f.to_string()).collect();
+        if let Some(extra) = block.get_string_list("add_fields") {
+            for f in extra {
+                if !fields.contains(&f) {
+                    fields.push(f);
+                }
+            }
+        }
+        Self { fields }
+    }
+}
+
+impl Filter for TiDetectionsFilter {
+    fn process(&self, event: Event, _state: &StateStore) -> anyhow::Result<Vec<Event>> {
+        let Some(Value::Array(matches)) = event.get("ti_matches").cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(matches.len());
+        for m in matches {
+            let Value::Object(m) = m else { continue };
+            let mut det = Event::new();
+            for f in &self.fields {
+                if let Some(v) = event.get(f) {
+                    det.set(f, v.clone());
+                }
+            }
+            if !det.contains("timestamp") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                det.set("timestamp", now);
+            }
+            for key in ["ti_policy_id", "ti_policy_name", "ti_datasource", "ti_incident_priority"] {
+                if let Some(v) = event.get(key) {
+                    det.set(key, v.clone());
+                }
+            }
+            for (from, to) in [
+                ("field", "ti_field"),
+                ("type", "ti_type"),
+                ("value", "ti_value"),
+                ("score", "ti_score"),
+                ("sources", "ti_sources"),
+            ] {
+                if let Some(v) = m.get(from) {
+                    det.set(to, v.clone());
+                }
+            }
+            out.push(det);
+        }
+        Ok(out)
     }
 }
 
@@ -2629,7 +2787,12 @@ impl IncidentEnrichmentFilter {
             filter.name_template = Some(t.to_string());
         }
         if let Some(p) = block.get_str("incident_priority").filter(|p| !p.trim().is_empty()) {
-            filter.incident_priority = Some(p.trim().to_lowercase());
+            // A template keeps the case of the field names
+            filter.incident_priority = Some(if p.contains("%{") {
+                p.trim().to_string()
+            } else {
+                p.trim().to_lowercase()
+            });
         }
         if let Some(scores) = block.get_map("field_scores") {
             for (k, v) in scores {
@@ -2814,11 +2977,30 @@ impl IncidentEnrichmentFilter {
     }
 }
 
+impl IncidentEnrichmentFilter {
+    /// Priority given by incident_priority, which can name event fields
+    /// ("%{ti_incident_priority}"). None when it is not set or renders empty.
+    fn forced_priority(&self, event: &Event) -> Option<String> {
+        let template = self.incident_priority.as_ref()?;
+        let rendered = if template.contains("%{") {
+            event.interpolate(template)
+        } else {
+            template.clone()
+        };
+        let rendered = rendered.trim().to_lowercase();
+        if rendered.is_empty() || rendered.contains("%{") {
+            None
+        } else {
+            Some(rendered)
+        }
+    }
+}
+
 impl Filter for IncidentEnrichmentFilter {
     fn process(&self, mut event: Event, state: &StateStore) -> anyhow::Result<Vec<Event>> {
         let prefix = self.get_key_prefix(&event);
-        let priority = self
-            .incident_priority
+        let forced_priority = self.forced_priority(&event);
+        let priority = forced_priority
             .clone()
             .unwrap_or_else(|| self.get_priority(&event));
         let malware_score = event
@@ -2878,7 +3060,7 @@ impl Filter for IncidentEnrichmentFilter {
                     let _ = state.set_raw_kv(&cache_key, &matched_uuid, Some(self.cache_expiration));
                 }
             }
-        } else if self.incident_priority.is_some()
+        } else if forced_priority.is_some()
             || self.is_required_priority_or_above(&priority, malware_score)
         {
             // New incident creation
@@ -2976,6 +3158,7 @@ pub fn from_plugin_block(block: &PluginBlock) -> anyhow::Result<Option<Box<dyn F
         "druid_metrics" => Box::new(DruidMetricsFilter::from_block(block)),
         "threat_intelligence" => Box::new(ThreatIntelligenceFilter::from_block(block)),
         "incident_enrichment" => Box::new(IncidentEnrichmentFilter::from_block(block)),
+        "ti_detections" => Box::new(TiDetectionsFilter::from_block(block)),
         "intrusion" => Box::new(IntrusionFilter::from_block(block)),
         "device_enrichment" | "deviceenrichment" => {
             Box::new(DeviceEnrichmentFilter::from_block(block))

@@ -2155,6 +2155,33 @@ pub struct ThreatIntelligenceFilter {
     circuit_breaker_until: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// What the threat intelligence says of an indicator
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TiLookup {
+    Clean,
+    /// The stored value: "<weight>|<sources>"
+    Malicious(String),
+    Unknown,
+}
+
+impl TiLookup {
+    fn encode(&self) -> Option<String> {
+        match self {
+            TiLookup::Clean => Some("c".to_string()),
+            TiLookup::Malicious(v) => Some(format!("m{}", v)),
+            TiLookup::Unknown => None,
+        }
+    }
+
+    fn decode(cached: Option<&str>) -> Self {
+        match cached {
+            Some("c") => TiLookup::Clean,
+            Some(v) if v.starts_with('m') => TiLookup::Malicious(v[1..].to_string()),
+            _ => TiLookup::Unknown,
+        }
+    }
+}
+
 impl Default for ThreatIntelligenceFilter {
     fn default() -> Self {
         Self {
@@ -2329,6 +2356,64 @@ impl ThreatIntelligenceFilter {
         None
     }
 
+    /// Hash of the indicators of a type of a policy in Redis (written by the webui):
+    /// fields `c:<value>` (clean), `m:<value>` ("<weight>|<sources>") and `_v` (loaded)
+    pub fn redis_hash_key(&self, policy_id: &str, ind_type: &str) -> String {
+        format!("{}:{}:{}", self.key_prefix, policy_id, ind_type)
+    }
+
+    /// Clean, malicious or unknown. Redis first: when the webui has loaded the
+    /// policy there (`_v`) its answer is the good one. Without it (webui before
+    /// the move to Redis) or when Redis fails, the keys of memcached as before.
+    pub fn lookup_indicator(
+        &self,
+        policy_id: &str,
+        ind_type: &str,
+        val: &str,
+        state: &StateStore,
+    ) -> TiLookup {
+        let cache_key = format!("{}:{}:{}:{}", self.key_prefix, policy_id, ind_type, val);
+        if let Some(entry) = self.cache.get(&cache_key) {
+            let (ref cached, ref instant) = *entry;
+            if instant.elapsed() < std::time::Duration::from_secs(30) {
+                return TiLookup::decode(cached.as_deref());
+            }
+        }
+
+        if state.has_backend() {
+            let clean_field = format!("c:{}", val);
+            let mal_field = format!("m:{}", val);
+            let fields = ["_v", clean_field.as_str(), mal_field.as_str()];
+            let hash_key = self.redis_hash_key(policy_id, ind_type);
+            if let Ok(Some(values)) = state.hmget_raw(&hash_key, &fields) {
+                if values.first().is_some_and(|v| v.is_some()) {
+                    let found = if values.get(1).is_some_and(|v| v.is_some()) {
+                        TiLookup::Clean
+                    } else if let Some(Some(stored)) = values.get(2) {
+                        TiLookup::Malicious(stored.clone())
+                    } else {
+                        TiLookup::Unknown
+                    };
+                    self.insert_cache(&cache_key, found.encode());
+                    return found;
+                }
+            }
+        }
+
+        let clean_key = format!("{}:{}:{}:c:{}", self.key_prefix, policy_id, ind_type, val);
+        let found = if self.lookup_key(&clean_key, state).is_some() {
+            TiLookup::Clean
+        } else {
+            let mal_key = format!("{}:{}:{}:m:{}", self.key_prefix, policy_id, ind_type, val);
+            match self.lookup_key(&mal_key, state) {
+                Some(stored) => TiLookup::Malicious(stored),
+                None => TiLookup::Unknown,
+            }
+        };
+        self.insert_cache(&cache_key, found.encode());
+        found
+    }
+
     pub fn lookup_key(&self, key: &str, state: &StateStore) -> Option<String> {
         if !self.memcached_servers.is_empty() {
             if let Some(val) = self.query_memcached(key) {
@@ -2487,16 +2572,21 @@ impl Filter for ThreatIntelligenceFilter {
                 continue;
             }
 
-            let clean_key = format!("{}:{}:{}:c:{}", self.key_prefix, policy_id, ind_type, val);
-            if self.lookup_key(&clean_key, state).is_some() {
-                clean_indicators.insert(field.clone());
-                continue;
-            }
-
-            let mal_key = format!("{}:{}:{}:m:{}", self.key_prefix, policy_id, ind_type, val);
-            if let Some(stored) = self.lookup_key(&mal_key, state) {
-                let (weight, sources) = parse_ti_value(&stored);
-                malicious_candidates.push((field.clone(), ind_type.clone(), val, weight, sources));
+            match self.lookup_indicator(&policy_id, ind_type, &val, state) {
+                TiLookup::Clean => {
+                    clean_indicators.insert(field.clone());
+                }
+                TiLookup::Malicious(stored) => {
+                    let (weight, sources) = parse_ti_value(&stored);
+                    malicious_candidates.push((
+                        field.clone(),
+                        ind_type.clone(),
+                        val,
+                        weight,
+                        sources,
+                    ));
+                }
+                TiLookup::Unknown => {}
             }
         }
 

@@ -523,6 +523,22 @@ impl StateStore {
         }
     }
 
+    /// HMGET of a hash in the backend (Redis), not cached: None without a backend
+    pub fn hmget_raw(
+        &self,
+        key: &str,
+        fields: &[&str],
+    ) -> anyhow::Result<Option<Vec<Option<String>>>> {
+        match &self.backend {
+            Some(backend) => backend.hmget_raw(key, fields).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
     pub fn get_raw_kv(&self, key: &str) -> anyhow::Result<Option<String>> {
         if let Some(backend) = &self.backend {
             return backend.get_raw_kv(key);

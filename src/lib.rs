@@ -7,3 +7,4 @@ pub mod ipc;
 pub mod outputs;
 pub mod state;
 pub mod stats;
+pub mod status_http;

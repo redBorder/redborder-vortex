@@ -79,6 +79,12 @@ pub trait ClusterBackend: Send + Sync {
     fn get_raw_kv(&self, key: &str) -> anyhow::Result<Option<String>>;
 
     fn set_raw_kv(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> anyhow::Result<()>;
+
+    /// HMGET of a hash, without prefix (keys shared with other services,
+    /// such as the threat intelligence of the webui)
+    fn hmget_raw(&self, key: &str, fields: &[&str]) -> anyhow::Result<Vec<Option<String>>>;
+
+    fn hset_raw(&self, key: &str, field: &str, value: &str) -> anyhow::Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1252,6 +1258,24 @@ impl ClusterBackend for RedisClusterBackend {
             Ok(())
         })
     }
+
+    fn hmget_raw(&self, key: &str, fields: &[&str]) -> anyhow::Result<Vec<Option<String>>> {
+        if fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let values: Vec<Option<String>> =
+                redis::cmd("HMGET").arg(key).arg(fields).query(conn)?;
+            Ok(values)
+        })
+    }
+
+    fn hset_raw(&self, key: &str, field: &str, value: &str) -> anyhow::Result<()> {
+        self.with_conn(|conn| {
+            let _: () = redis::cmd("HSET").arg(key).arg(field).arg(value).query(conn)?;
+            Ok(())
+        })
+    }
 }
 
 type StorePartition = DashMap<String, Map<String, Value>>;
@@ -1264,6 +1288,7 @@ pub struct InMemoryClusterBackend {
     counters: Arc<DashMap<String, DashMap<String, i64>>>,
     kv: Arc<DashMap<String, String>>,
     kv_ttls: Arc<DashMap<String, f64>>,
+    hashes: Arc<DashMap<String, DashMap<String, String>>>,
 }
 
 impl InMemoryClusterBackend {
@@ -1274,6 +1299,7 @@ impl InMemoryClusterBackend {
             counters: Arc::new(DashMap::new()),
             kv: Arc::new(DashMap::new()),
             kv_ttls: Arc::new(DashMap::new()),
+            hashes: Arc::new(DashMap::new()),
         }
     }
 }
@@ -1477,6 +1503,22 @@ impl ClusterBackend for InMemoryClusterBackend {
 
     fn set_raw_kv(&self, key: &str, value: &str, _ttl_secs: Option<u64>) -> anyhow::Result<()> {
         self.kv.insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn hmget_raw(&self, key: &str, fields: &[&str]) -> anyhow::Result<Vec<Option<String>>> {
+        let hash = self.hashes.get(key);
+        Ok(fields
+            .iter()
+            .map(|f| hash.as_ref().and_then(|h| h.get(*f).map(|v| v.value().clone())))
+            .collect())
+    }
+
+    fn hset_raw(&self, key: &str, field: &str, value: &str) -> anyhow::Result<()> {
+        self.hashes
+            .entry(key.to_string())
+            .or_default()
+            .insert(field.to_string(), value.to_string());
         Ok(())
     }
 }

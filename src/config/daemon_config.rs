@@ -11,6 +11,9 @@ pub struct DaemonConfig {
     pub pipelines_yml: Option<String>,
     #[serde(rename = "ipc.socket")]
     pub ipc_socket: Option<String>,
+    /// host:port of the read-only HTTP status endpoint (GET /v1/status); not started without it
+    #[serde(rename = "status.http")]
+    pub status_http: Option<String>,
     #[serde(rename = "redis.url")]
     pub redis_url: Option<String>,
     #[serde(rename = "redis.password")]
@@ -151,6 +154,9 @@ impl DaemonConfig {
         }
         if other.ipc_socket.is_some() {
             self.ipc_socket = other.ipc_socket;
+        }
+        if other.status_http.is_some() {
+            self.status_http = other.status_http;
         }
         let other_has_url = other.redis_url.is_some();
         let other_has_non_empty_sentinel = other

@@ -253,6 +253,11 @@ impl StateStore {
         Ok(())
     }
 
+    /// Number of entries of a store (L1), without copying them
+    pub fn store_len(&self, store_name: &str) -> usize {
+        self.stores.get(store_name).map(|store| store.len()).unwrap_or(0)
+    }
+
     pub fn get_store(&self, store_name: &str) -> HashMap<String, Map<String, Value>> {
         let mut out = HashMap::new();
         if let Some(store) = self.stores.get(store_name) {

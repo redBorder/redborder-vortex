@@ -198,7 +198,7 @@ impl StatsRegistry {
             MOBILITY_STORE,
         ];
         for s in base_stores {
-            state_stores.insert(s.to_string(), state.get_store(s).len());
+            state_stores.insert(s.to_string(), state.store_len(s));
         }
         for s in [
             MOBILITY_STORE,
@@ -208,7 +208,7 @@ impl StatsRegistry {
             RADIUS_STORE,
         ] {
             let hist = format!("{}{}", s, HISTORICAL_SUFFIX);
-            let len = state.get_store(&hist).len();
+            let len = state.store_len(&hist);
             if len > 0 {
                 state_stores.insert(hist, len);
             }

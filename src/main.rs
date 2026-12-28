@@ -550,6 +550,25 @@ async fn main() {
                 }
             };
 
+            // Read-only status for the monitor of the webui: optional, a failure is not fatal
+            let _status_http_handle = daemon_config
+                .as_ref()
+                .and_then(|dc| dc.status_http.as_deref())
+                .map(str::trim)
+                .filter(|addr| !addr.is_empty())
+                .and_then(|addr| {
+                    match redborder_vortex::status_http::start_status_http(addr, stats.clone(), state.clone()) {
+                        Ok(h) => {
+                            println!("Status HTTP listening on {}", h.local_addr());
+                            Some(h)
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to start the status HTTP listener at {}: {:#}", addr, e);
+                            None
+                        }
+                    }
+                });
+
             // Daemon-level shutdown channel (for long-lived tasks: Postgres, Redis)
             let (daemon_shutdown_tx, daemon_shutdown_rx) = tokio::sync::watch::channel(false);
 

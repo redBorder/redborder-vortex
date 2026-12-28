@@ -564,3 +564,15 @@ kafka.auto_key_mac_topics:
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_daemon_config_status_http() {
+    let cfg: DaemonConfig = serde_yaml::from_str("status.http: \"0.0.0.0:8479\"\n").unwrap();
+    assert_eq!(cfg.status_http.as_deref(), Some("0.0.0.0:8479"));
+    let cfg: DaemonConfig = serde_yaml::from_str("ipc.socket: \"/run/x.sock\"\n").unwrap();
+    assert_eq!(cfg.status_http, None);
+
+    let mut base: DaemonConfig = serde_yaml::from_str("status.http: \"0.0.0.0:8479\"\n").unwrap();
+    base.merge(serde_yaml::from_str("ipc.socket: \"/run/x.sock\"\n").unwrap());
+    assert_eq!(base.status_http.as_deref(), Some("0.0.0.0:8479"));
+}

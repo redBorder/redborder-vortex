@@ -420,6 +420,143 @@ fn test_druid_metrics_filter() {
     assert!(u_out.is_empty());
 }
 
+fn druid_event(service: &str, metric: &str, value: i64) -> Event {
+    let mut ev = Event::new();
+    ev.set("timestamp", "2023-05-01T12:00:00.000Z");
+    ev.set("service", service);
+    ev.set("metric", metric);
+    ev.set("value", value);
+    ev.set("host", "manager01.node.redborder.cluster:8081");
+    ev.set("feed", "metrics");
+    ev
+}
+
+#[test]
+fn test_druid_metrics_filter_timeouts_and_pending() {
+    let state = StateStore::new_standalone();
+    let filter = DruidMetricsFilter::new();
+
+    for (service, metric, monitor) in [
+        (
+            "druid/broker",
+            "query/timeout/count",
+            "broker_query_timeout_count",
+        ),
+        (
+            "druid/broker",
+            "mergeBuffer/pendingRequests",
+            "broker_merge_buffer_pending_requests",
+        ),
+        (
+            "historical",
+            "query/timeout/count",
+            "historical_query_timeout_count",
+        ),
+        (
+            "historical",
+            "mergeBuffer/pendingRequests",
+            "historical_merge_buffer_pending_requests",
+        ),
+        (
+            "historical",
+            "segment/scan/active",
+            "historical_segment_scan_active",
+        ),
+    ] {
+        let out = filter
+            .process(druid_event(service, metric, 3), &state)
+            .unwrap();
+        assert_eq!(out.len(), 1, "{service} {metric}");
+        assert_eq!(out[0].get_str("monitor").as_deref(), Some(monitor));
+        assert!(out[0].get("instance").is_none());
+    }
+}
+
+#[test]
+fn test_druid_metrics_filter_health_per_datasource() {
+    let state = StateStore::new_standalone();
+    let filter = DruidMetricsFilter::new();
+
+    let mut ev = druid_event("druid/coordinator", "segment/unavailable/count", 4);
+    ev.set("dataSource", "rb_flow");
+    ev.set("dutyGroup", "HistoricalManagementDuties");
+    let out = filter.process(ev, &state).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].get_str("monitor").as_deref(),
+        Some("coordinator_segment_unavailable_count")
+    );
+    assert_eq!(out[0].get_str("instance").as_deref(), Some("rb_flow"));
+    assert_eq!(out[0].get_str("sensor_name").as_deref(), Some("manager01"));
+    assert!(out[0].get("dataSource").is_none());
+    assert!(out[0].get("dutyGroup").is_none());
+
+    let mut ev = druid_event("druid/overlord", "ingest/kafka/lag", 120);
+    ev.set("dataSource", "rb_event");
+    ev.set("stream", "rb_event_post");
+    let out = filter.process(ev, &state).unwrap();
+    assert_eq!(
+        out[0].get_str("monitor").as_deref(),
+        Some("overlord_ingest_kafka_lag")
+    );
+    assert_eq!(out[0].get_str("instance").as_deref(), Some("rb_event"));
+    assert!(out[0].get("stream").is_none());
+
+    // The indexer sends the dimensions of its tasks as lists
+    let mut ev = druid_event("druid/indexer", "ingest/events/unparseable", 2);
+    ev.set("dataSource", json!(["rb_flow"]));
+    ev.set("taskId", json!(["index_kafka_rb_flow_abc"]));
+    let out = filter.process(ev, &state).unwrap();
+    assert_eq!(
+        out[0].get_str("monitor").as_deref(),
+        Some("indexer_ingest_events_unparseable")
+    );
+    assert_eq!(out[0].get_str("instance").as_deref(), Some("rb_flow"));
+    assert!(out[0].get("taskId").is_none());
+
+    // Other coordinator metrics are still dropped
+    let out = filter
+        .process(
+            druid_event("druid/coordinator", "segment/poll/time", 5),
+            &state,
+        )
+        .unwrap();
+    assert!(out.is_empty());
+}
+
+#[test]
+fn test_druid_metrics_filter_jvm_heap() {
+    let state = StateStore::new_standalone();
+    let filter = DruidMetricsFilter::new();
+
+    for (service, monitor) in [
+        ("druid/broker", "broker_jvm_heap_used"),
+        ("historical", "historical_jvm_heap_used"),
+        ("druid/coordinator", "coordinator_jvm_heap_used"),
+        ("druid/overlord", "overlord_jvm_heap_used"),
+        ("druid/indexer", "indexer_jvm_heap_used"),
+        ("druid/router", "router_jvm_heap_used"),
+    ] {
+        let mut ev = druid_event(service, "jvm/mem/used", 184581080);
+        ev.set("memKind", "heap");
+        ev.set("jvmVersion", "17.0.13");
+        let out = filter.process(ev, &state).unwrap();
+        assert_eq!(out.len(), 1, "{service}");
+        assert_eq!(out[0].get_str("monitor").as_deref(), Some(monitor));
+        assert_eq!(out[0].get_str("unit").as_deref(), Some("bytes"));
+        assert!(out[0].get("memKind").is_none());
+        assert!(out[0].get("jvmVersion").is_none());
+    }
+
+    // nonheap and the other jvm metrics are dropped
+    let mut ev = druid_event("druid/broker", "jvm/mem/used", 1000);
+    ev.set("memKind", "nonheap");
+    assert!(filter.process(ev, &state).unwrap().is_empty());
+    let mut ev = druid_event("druid/broker", "jvm/mem/max", 1000);
+    ev.set("memKind", "heap");
+    assert!(filter.process(ev, &state).unwrap().is_empty());
+}
+
 #[test]
 fn test_threat_intelligence_and_incident_enrichment_filters() {
     let state = StateStore::new_standalone();

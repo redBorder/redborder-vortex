@@ -2033,6 +2033,10 @@ fn map_druid_metric(service: &str, metric: &str) -> Option<(&'static str, &'stat
             }
             "query/cache/total/timeouts" => Some(("broker_cache_timeouts", "timeouts", false)),
             "query/cache/total/errors" => Some(("broker_cache_errors", "errors", false)),
+            "query/timeout/count" => Some(("broker_query_timeout_count", "count", false)),
+            "mergeBuffer/pendingRequests" => {
+                Some(("broker_merge_buffer_pending_requests", "requests", false))
+            }
             _ => None,
         },
         "historical" | "druid/historical" => match metric {
@@ -2056,13 +2060,83 @@ fn map_druid_metric(service: &str, metric: &str) -> Option<(&'static str, &'stat
             "segment/scan/pending" => {
                 Some(("historical_segment_scan_pending", "segments", false))
             }
+            "segment/scan/active" => Some(("historical_segment_scan_active", "segments", false)),
+            "query/timeout/count" => Some(("historical_query_timeout_count", "count", false)),
+            "mergeBuffer/pendingRequests" => {
+                Some(("historical_merge_buffer_pending_requests", "requests", false))
+            }
+            _ => None,
+        },
+        // Health of the cluster: segments that the historicals do not serve
+        "druid/coordinator" | "coordinator" => match metric {
+            "segment/unavailable/count" => {
+                Some(("coordinator_segment_unavailable_count", "segments", false))
+            }
+            "segment/underReplicated/count" => {
+                Some(("coordinator_segment_under_replicated_count", "segments", false))
+            }
+            _ => None,
+        },
+        // Kafka ingestion: how far the supervisors are behind the topics
+        "druid/overlord" | "overlord" => match metric {
+            "ingest/kafka/lag" => Some(("overlord_ingest_kafka_lag", "messages", false)),
+            "ingest/kafka/maxLag" => Some(("overlord_ingest_kafka_max_lag", "messages", false)),
+            _ => None,
+        },
+        "druid/indexer" | "indexer" | "druid/middleManager" | "middleManager" | "druid/peon"
+        | "peon" => match metric {
+            "ingest/events/processed" => {
+                Some(("indexer_ingest_events_processed", "events", false))
+            }
+            "ingest/events/unparseable" => {
+                Some(("indexer_ingest_events_unparseable", "events", false))
+            }
+            "ingest/events/thrownAway" => {
+                Some(("indexer_ingest_events_thrown_away", "events", false))
+            }
             _ => None,
         },
         _ => None,
     }
 }
 
-const DRUID_REMOVE_FIELDS: [&str; 13] = [
+/// Short name of a Druid service, for the monitors of every service (JVM heap)
+fn druid_service_prefix(service: &str) -> Option<&'static str> {
+    match service.trim_start_matches("druid/") {
+        "broker" => Some("broker"),
+        "historical" => Some("historical"),
+        "coordinator" => Some("coordinator"),
+        "overlord" => Some("overlord"),
+        "indexer" | "middleManager" | "peon" => Some("indexer"),
+        "router" => Some("router"),
+        _ => None,
+    }
+}
+
+/// The datasource of a Druid metric: a string, or a list in the metrics of the tasks
+/// (ingest/*, where the indexer sends ["rb_flow"])
+fn druid_data_source(event: &Event) -> Option<String> {
+    match event.get("dataSource")? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(list) => {
+            let names: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
+            (!names.is_empty()).then(|| names.join(","))
+        }
+        _ => None,
+    }
+}
+
+/// JVM heap in use of each Druid service (memKind heap; nonheap is not kept)
+fn map_druid_jvm_metric(event: &Event, service: &str, metric: &str) -> Option<String> {
+    if metric != "jvm/mem/used" || event.get_str("memKind").as_deref() != Some("heap") {
+        return None;
+    }
+    druid_service_prefix(service).map(|prefix| format!("{prefix}_jvm_heap_used"))
+}
+
+// Fields of the Druid events that rb_monitor does not keep (dataSource goes to instance;
+// taskId, groupId and partition would only add cardinality to rb_monitor)
+const DRUID_REMOVE_FIELDS: [&str; 25] = [
     "version",
     "service",
     "feed",
@@ -2076,6 +2150,18 @@ const DRUID_REMOVE_FIELDS: [&str; 13] = [
     "interval",
     "context",
     "enableParallelMerge",
+    "dataSource",
+    "dutyGroup",
+    "tier",
+    "priority",
+    "taskId",
+    "groupId",
+    "taskType",
+    "taskStatus",
+    "stream",
+    "partition",
+    "memKind",
+    "jvmVersion",
 ];
 
 impl Filter for DruidMetricsFilter {
@@ -2089,10 +2175,20 @@ impl Filter for DruidMetricsFilter {
             return Ok(vec![]);
         };
 
-        let Some((monitor, unit, div_by_1000)) = map_druid_metric(&service, &metric) else {
-            event.cancel();
-            return Ok(vec![]);
-        };
+        let (monitor, unit, div_by_1000) =
+            if let Some((m, u, d)) = map_druid_metric(&service, &metric) {
+                (m.to_string(), u, d)
+            } else if let Some(m) = map_druid_jvm_metric(&event, &service, &metric) {
+                (m, "bytes", false)
+            } else {
+                event.cancel();
+                return Ok(vec![]);
+            };
+
+        // Metrics with a value per datasource: one instance of the monitor per datasource
+        if let Some(data_source) = druid_data_source(&event) {
+            event.set("instance", data_source);
+        }
 
         if let Some(ts_str) = event.get("timestamp").and_then(|v| v.as_str()) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {

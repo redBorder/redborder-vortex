@@ -93,7 +93,7 @@ jobs:
       - name: Scan SBOM with Trivy
         run: |
           trivy sbom --format json --output "${{ github.event.repository.name }}-vulnerabilities.json" "${{ github.event.repository.name }}-sbom.spdx.json"
-          trivy sbom --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "${{ github.event.repository.name }}-sbom.spdx.json"
+          trivy sbom --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --ignorefile .trivyignore "${{ github.event.repository.name }}-sbom.spdx.json"
 
       - name: Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

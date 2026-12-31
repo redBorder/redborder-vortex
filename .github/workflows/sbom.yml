@@ -49,7 +49,7 @@ jobs:
       - name: Scan SBOM with Trivy
         run: |
           trivy sbom --format json --output "$NAME-vulnerabilities.json" "$NAME-sbom.spdx.json"
-          trivy sbom --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "$NAME-sbom.spdx.json"
+          trivy sbom --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --ignorefile .trivyignore "$NAME-sbom.spdx.json"
 
       - name: Upload SBOM artifact
         if: ${{ always() && !env.ACT }}
